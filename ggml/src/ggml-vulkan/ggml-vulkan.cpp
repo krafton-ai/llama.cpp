@@ -8075,7 +8075,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
 // query heads are adjacent, a single GEMM can consume all heads as columns.
 static bool ggml_vk_mla_prefill_gemm(
         ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * q, const ggml_tensor * k,
-        const ggml_tensor * v, const ggml_tensor * mask, ggml_tensor * dst, float scale, bool long_window) {
+        const ggml_tensor * v, const ggml_tensor * mask, ggml_tensor * dst, float scale) {
     constexpr uint32_t key_width = 576;
     constexpr uint32_t value_width = 512;
     constexpr uint32_t heads = 40;
@@ -8083,8 +8083,16 @@ static bool ggml_vk_mla_prefill_gemm(
     const uint32_t cells = k->ne[1];
     const auto & device = ctx->device;
     const auto & limits = device->properties.limits;
-    const uint64_t work_limit = long_window ? 4'500'000'000'000 : 1'500'000'000'000;
-    const uint32_t cell_limit = long_window ? 98304 : 32768;
+    vk_pipeline softmax = cells > 1024 ? device->pipeline_soft_max_f32_f16_wg512 : device->pipeline_soft_max_f32_f16;
+    const uint32_t softmax_lanes = cells > 1024 ? 512 : device->subgroup_size;
+    if (!device->fp16 || !device->pipeline_cpy_transpose_16 || !softmax ||
+        limits.maxComputeWorkGroupInvocations < std::max(256u, softmax_lanes) ||
+        limits.maxComputeWorkGroupSize[0] < std::max(32u, softmax_lanes) ||
+        limits.maxComputeWorkGroupSize[1] < 8) {
+        return false;
+    }
+    constexpr uint64_t work_limit = 4'500'000'000'000;
+    constexpr uint32_t cell_limit = 98304;
     if (queries < 9 || !cells || cells > cell_limit ||
         2ull * queries * heads * cells * (key_width + value_width) > work_limit ||
         !mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != cells ||
@@ -8133,7 +8141,8 @@ static bool ggml_vk_mla_prefill_gemm(
     vk_pipeline pv_pipeline = pick_pipeline(value_width, columns, cells, pv_aligned);
     uint32_t split = ggml_vk_guess_split_k(ctx, value_width, columns, cells, false, pv_pipeline);
     uint64_t split_size = split > 1 ? uint64_t(split) * columns * value_width * sizeof(float) : 0;
-    if (split_size > std::min<uint64_t>(buffer_limit, 16ull << 20)) {
+    if (split_size > std::min<uint64_t>(buffer_limit, 16ull << 20) ||
+        (split > 1 && !device->pipeline_matmul_split_k_reduce)) {
         split = 1;
         split_size = 0;
     }
@@ -8167,7 +8176,6 @@ static bool ggml_vk_mla_prefill_gemm(
         {std::min(CEIL_DIV(cells, 32u), limits.maxComputeWorkGroupCount[0]),
          std::min(CEIL_DIV(value_width, 32u), limits.maxComputeWorkGroupCount[1]), 1});
 
-    vk_pipeline softmax = cells > 1024 ? device->pipeline_soft_max_f32_f16_wg512 : device->pipeline_soft_max_f32_f16;
     const uint32_t tiles = CEIL_DIV(queries, query_tile);
     ggml_pipeline_request_descriptor_sets(ctx, softmax, tiles);
     if (split > 1) {
@@ -8371,13 +8379,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
-    static const char * gemm_mla = getenv("GGML_VK_GEMM_MLA");
-    if (gemm_mla && ctx->device->architecture == AMD_RDNA2 && tuning_params.path == FA_SCALAR &&
-        q->type == GGML_TYPE_F32 && HSK == 576 && HSV == 512 && neq2 == 40 &&
+    if (q->type == GGML_TYPE_F32 && HSK == 576 && HSV == 512 && neq2 == 40 &&
         neq3 == 1 && nek2 == 1 && nev2 == 1 && nek3 == 1 && nev3 == 1 &&
         k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
         !sinks && n_kv_max == 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
-        ggml_vk_mla_prefill_gemm(ctx, subctx, q, k, v, mask, dst, scale, strcmp(gemm_mla, "long") == 0)) {
+        ggml_vk_mla_prefill_gemm(ctx, subctx, q, k, v, mask, dst, scale)) {
         return;
     }
 
