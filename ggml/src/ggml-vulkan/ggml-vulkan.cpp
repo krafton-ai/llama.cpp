@@ -8071,6 +8071,165 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     return supported;
 }
 
+// Shared-KV prefill inspired by the Raon-1 nano Vulkan matmul path. When
+// query heads are adjacent, a single GEMM can consume all heads as columns.
+static bool ggml_vk_mla_prefill_gemm(
+        ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * mask, ggml_tensor * dst, float scale, bool long_window) {
+    constexpr uint32_t key_width = 576;
+    constexpr uint32_t value_width = 512;
+    constexpr uint32_t heads = 40;
+    const uint32_t queries = q->ne[1];
+    const uint32_t cells = k->ne[1];
+    const auto & device = ctx->device;
+    const auto & limits = device->properties.limits;
+    const uint64_t work_limit = long_window ? 4'500'000'000'000 : 1'500'000'000'000;
+    const uint32_t cell_limit = long_window ? 98304 : 32768;
+    if (queries < 9 || !cells || cells > cell_limit ||
+        2ull * queries * heads * cells * (key_width + value_width) > work_limit ||
+        !mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != cells ||
+        mask->ne[1] < queries || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        mask->nb[0] != sizeof(ggml_fp16_t) || mask->nb[1] != cells * sizeof(ggml_fp16_t) ||
+        q->nb[2] != key_width * sizeof(float) || q->nb[1] != heads * q->nb[2] ||
+        dst->nb[1] != value_width * sizeof(float) || dst->nb[2] != heads * dst->nb[1]) {
+        return false;
+    }
+
+    const uint64_t align = limits.minStorageBufferOffsetAlignment;
+    const uint64_t buffer_limit = std::min<uint64_t>(limits.maxStorageBufferRange, device->max_buffer_size);
+    for (const ggml_tensor * tensor : {q, k, v, mask, static_cast<const ggml_tensor *>(dst)}) {
+        if (ggml_nbytes(tensor) > buffer_limit || ggml_vk_tensor_buffer_offset(ctx, tensor) % align != 0) {
+            return false;
+        }
+    }
+    const uint64_t score_row_bytes = uint64_t(cells) * heads * sizeof(float);
+    const uint64_t score_budget = std::min<uint64_t>(64ull << 20, buffer_limit);
+    const uint32_t query_tile = std::min<uint32_t>({128, queries, uint32_t(score_budget / score_row_bytes)});
+    if (!query_tile || (query_tile * q->nb[1]) % align || (query_tile * dst->nb[2]) % align ||
+        (query_tile * mask->nb[1]) % align) {
+        return false;
+    }
+
+    const auto * pipelines = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F16, GGML_TYPE_F32, GGML_PREC_F32);
+    if (!pipelines) {
+        return false;
+    }
+    auto pick_pipeline = [&](uint32_t m, uint32_t n, uint32_t depth, bool aligned_strides) {
+        const uint32_t alignment = ggml_vk_guess_matmul_pipeline_align_map(ctx, *pipelines, m, n, false);
+        const bool aligned = aligned_strides && depth % alignment == 0 && m > 8 && n > 8;
+        return ggml_vk_guess_matmul_pipeline_map(ctx, *pipelines, m, n, aligned, false);
+    };
+
+    const uint32_t columns = query_tile * heads;
+    const uint64_t score_size = score_row_bytes * query_tile;
+    const uint64_t transpose_size = uint64_t(cells) * value_width * sizeof(ggml_fp16_t);
+    if (transpose_size > buffer_limit) {
+        return false;
+    }
+    // Vulkan descriptor alignment is independent of the vector-load kernel's alignment.
+    const bool qk_aligned = k->nb[1] % 16 == 0 && ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0 &&
+        ggml_vk_tensor_buffer_offset(ctx, q) % 16 == 0;
+    const bool pv_aligned = cells % 8 == 0 && ggml_vk_tensor_buffer_offset(ctx, dst) % 16 == 0;
+    vk_pipeline pv_pipeline = pick_pipeline(value_width, columns, cells, pv_aligned);
+    uint32_t split = ggml_vk_guess_split_k(ctx, value_width, columns, cells, false, pv_pipeline);
+    uint64_t split_size = split > 1 ? uint64_t(split) * columns * value_width * sizeof(float) : 0;
+    if (split_size > std::min<uint64_t>(buffer_limit, 16ull << 20)) {
+        split = 1;
+        split_size = 0;
+    }
+    if (ctx->prealloc_size_x < transpose_size || ctx->prealloc_size_split_k < score_size ||
+        ctx->prealloc_size_y < split_size) {
+        ctx->prealloc_size_x = std::max<uint64_t>(ctx->prealloc_size_x, transpose_size);
+        ctx->prealloc_size_split_k = std::max<uint64_t>(ctx->prealloc_size_split_k, score_size);
+        ctx->prealloc_size_y = std::max<uint64_t>(ctx->prealloc_size_y, split_size);
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    ggml_vk_sync_buffers(ctx, subctx);
+    const vk_subbuffer scores{ctx->prealloc_split_k, 0, score_size};
+    const vk_subbuffer transposed{ctx->prealloc_x, 0, transpose_size};
+    const auto q_buffer = ggml_vk_tensor_subbuffer(ctx, q);
+    const auto k_buffer = ggml_vk_tensor_subbuffer(ctx, k);
+    const auto mask_buffer = ggml_vk_tensor_subbuffer(ctx, mask);
+    const auto dst_buffer = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    vk_op_unary_push_constants transpose{};
+    transpose.ne = cells * value_width;
+    transpose.ne00 = transpose.ne10 = cells;
+    transpose.ne01 = transpose.ne11 = value_width;
+    transpose.ne02 = transpose.ne03 = transpose.ne12 = transpose.ne13 = 1;
+    transpose.nb00 = v->nb[1] / sizeof(ggml_fp16_t);
+    transpose.nb01 = transpose.nb10 = 1;
+    transpose.nb11 = cells;
+    init_pushconst_fastdiv(transpose);
+    ggml_pipeline_request_descriptor_sets(ctx, device->pipeline_cpy_transpose_16, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, device->pipeline_cpy_transpose_16,
+        {ggml_vk_tensor_subbuffer(ctx, v), transposed}, transpose,
+        {std::min(CEIL_DIV(cells, 32u), limits.maxComputeWorkGroupCount[0]),
+         std::min(CEIL_DIV(value_width, 32u), limits.maxComputeWorkGroupCount[1]), 1});
+
+    vk_pipeline softmax = cells > 1024 ? device->pipeline_soft_max_f32_f16_wg512 : device->pipeline_soft_max_f32_f16;
+    const uint32_t tiles = CEIL_DIV(queries, query_tile);
+    ggml_pipeline_request_descriptor_sets(ctx, softmax, tiles);
+    if (split > 1) {
+        ggml_pipeline_request_descriptor_sets(ctx, device->pipeline_matmul_split_k_reduce, tiles);
+    }
+    auto suffix = [](vk_subbuffer buf, uint64_t offset) {
+        GGML_ASSERT(offset < buf.size);
+        return vk_subbuffer{buf.buffer, buf.offset + offset, buf.size - offset};
+    };
+
+    for (uint32_t row = 0; row < queries; row += query_tile) {
+        const uint32_t rows = std::min(query_tile, queries - row);
+        const uint32_t n = rows * heads;
+        const uint32_t key_stride = k->nb[1] / sizeof(ggml_fp16_t);
+        vk_pipeline qk = pick_pipeline(cells, n, key_width, qk_aligned);
+        vk_pipeline pv = pick_pipeline(value_width, n, cells, pv_aligned);
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_matmul(ctx, subctx, qk, vk_subbuffer{k_buffer}, suffix(q_buffer, row * q->nb[1]),
+            vk_subbuffer{scores}, vk_subbuffer{nullptr, 0, 0}, cells, n, key_width,
+            key_stride, key_width, cells, 0, 0, cells * n, 1, 1, 1, 1, 1, 1, n,
+            key_width * sizeof(float), cells * sizeof(float));
+
+        // GEMM columns are [head, query]. The mask uses query, with stride zero for head.
+        vk_op_soft_max_push_constants sm{
+            cells, rows, cells, heads, rows, rows, 1, 0, cells, 0,
+            scale, 0, 1, 1, 1, n, 2,
+        };
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, softmax,
+            {scores, suffix(mask_buffer, row * mask->nb[1]), scores, scores}, sm,
+            {std::min(n, 512u), CEIL_DIV(n, 512u), 1});
+
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_matmul(ctx, subctx, pv, vk_subbuffer{transposed}, vk_subbuffer{scores},
+            suffix(dst_buffer, row * dst->nb[2]),
+            vk_subbuffer{split > 1 ? ctx->prealloc_y : nullptr, 0, split_size}, value_width, n, cells,
+            cells, cells, value_width, 0, 0, value_width * n, split, 1, 1, 1, 1, 1, n,
+            cells * sizeof(float), value_width * sizeof(float));
+    }
+    ctx->prealloc_x_need_sync = true;
+    ctx->prealloc_split_k_need_sync = true;
+    if (split > 1) {
+        ctx->prealloc_y_need_sync = true;
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+        ctx->prealloc_y_last_tensor_used = nullptr;
+        ctx->prealloc_y_last_k_padded = false;
+    }
+    static std::once_flag reported;
+    std::call_once(reported, [&] {
+        GGML_LOG_INFO("ggml_vulkan: using shared-KV GEMM MLA on %s (query tile %u)\n",
+            device->name.c_str(), query_tile);
+    });
+    if (cells >= 89088) {
+        static std::once_flag reported_long;
+        std::call_once(reported_long, [&] {
+            GGML_LOG_INFO("ggml_vulkan: using shared-KV GEMM MLA near context limit (%u KV cells, %u queries)\n",
+                cells, queries);
+        });
+    }
+    return true;
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -8212,6 +8371,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
+    static const char * gemm_mla = getenv("GGML_VK_GEMM_MLA");
+    if (gemm_mla && ctx->device->architecture == AMD_RDNA2 && tuning_params.path == FA_SCALAR &&
+        q->type == GGML_TYPE_F32 && HSK == 576 && HSV == 512 && neq2 == 40 &&
+        neq3 == 1 && nek2 == 1 && nev2 == 1 && nek3 == 1 && nev3 == 1 &&
+        k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+        !sinks && n_kv_max == 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+        ggml_vk_mla_prefill_gemm(ctx, subctx, q, k, v, mask, dst, scale, strcmp(gemm_mla, "long") == 0)) {
+        return;
+    }
+
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
     uint32_t v_stride = (uint32_t)(nbv1 / ggml_type_size(v->type));
@@ -8244,8 +8413,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         aligned = false;
     }
 
+    // Bound the scalar MLA dispatch on RDNA2. Each tile still attends to
+    // the entire KV sequence via the existing split-K softmax reduction.
+    static const bool tiled_mla = getenv("GGML_VK_TILED_MLA") != nullptr;
+    constexpr uint32_t query_tile = 128;
+    constexpr uint32_t kv_tile = 4096;
+    const auto offset_alignment = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    const bool tile_queries = tiled_mla && ctx->device->architecture == AMD_RDNA2 &&
+        tuning_params.path == FA_SCALAR && HSK == 576 && HSV == 512 &&
+        neq1 > query_tile && KV > kv_tile && neq2 == 40 && neq3 == 1 && nek2 == 1 && nev2 == 1 &&
+        k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 &&
+        !use_sparse && !sinks &&
+        mask && nem0 == KV && nem1 >= neq1 && nem2 == 1 && nem3 == 1 &&
+        mask->nb[1] == KV * sizeof(ggml_fp16_t) &&
+        (query_tile * nbq1) % offset_alignment == 0 &&
+        (query_tile * nb2) % offset_alignment == 0 &&
+        (query_tile * mask->nb[1]) % offset_alignment == 0;
+
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+    bool use_mask_opt = mask && !tile_queries && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff);
@@ -8316,7 +8502,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    if (!use_sparse && split_k > 1) {
+    if (tile_queries) {
+        split_kv = ROUNDUP_POW2(kv_tile, alignment);
+        split_k = CEIL_DIV(KV, split_kv);
+    } else if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
@@ -8364,7 +8553,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // and the per-row m and L values (ne1 rows). We store all the matrices first, followed by the rows.
     // For matrices, the order is (inner to outer) [HSV, ne1, k, ne2, ne3].
     // For L/M, the order is (inner to outer) [ne1, k, ne2, ne3].
-    const uint64_t split_k_size = split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
+    const uint64_t split_ne2 = tile_queries ? query_tile : ne2;
+    const uint64_t split_k_size = split_k > 1 ? sizeof(float) * (HSV + 2) * ne1 * split_k * split_ne2 * ne3 : 0;
     if (split_k_size > ctx->device->properties.limits.maxStorageBufferRange) {
         GGML_ABORT("Requested preallocation size is too large");
     }
@@ -8607,6 +8797,47 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             pc_ph2, { (uint32_t)ph2_wg, (uint32_t)nev2, (uint32_t)neq3 });
 
         ctx->prealloc_x_need_sync = true;
+    } else if (tile_queries) {
+        static std::once_flag report_tiled_mla;
+        std::call_once(report_tiled_mla, [&] {
+            GGML_LOG_INFO("ggml_vulkan: using tiled MLA on %s (query tile %u, KV tile %u)\n",
+                ctx->device->name.c_str(), query_tile, split_kv);
+        });
+        const uint32_t tiles = CEIL_DIV(N, query_tile);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, tiles);
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, tiles);
+
+        auto subrange = [](vk_subbuffer buffer, uint64_t offset) {
+            GGML_ASSERT(offset < buffer.size);
+            return vk_subbuffer{ buffer.buffer, buffer.offset + offset, buffer.size - offset };
+        };
+        const vk_subbuffer split_buf{ ctx->prealloc_split_k, 0, split_k_size };
+        for (uint32_t first = 0; first < N; first += query_tile) {
+            if (ctx->prealloc_split_k_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            const uint32_t rows = std::min(query_tile, N - first);
+            auto tile_pc = pc;
+            tile_pc.N = rows;
+            tile_pc.ne2 = rows;
+            tile_pc.nem1 = rows;
+
+            const auto tile_q = subrange(q_buf, first * nbq1);
+            const auto tile_mask = subrange(mask_buf, first * mask->nb[1]);
+            const auto tile_out = subrange(dst_buf, first * nb2);
+            const uint32_t dispatch_x = CEIL_DIV(rows, Br) * split_k * pipeline->wg_denoms[0];
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {tile_q, k_buf, v_buf, tile_mask, sinks_buf, split_buf, mask_opt_buf, sparse_buf},
+                tile_pc, {dispatch_x, workgroups_y, workgroups_z});
+
+            ggml_vk_sync_buffers(ctx, subctx);
+            const vk_op_flash_attn_split_k_reduce_push_constants reduce_pc = {
+                HSV, (uint32_t)ne1, rows, 1, split_k, false,
+            };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                {split_buf, sinks_buf, tile_out}, reduce_pc, {(uint32_t)ne1, HSV, rows});
+            ctx->prealloc_split_k_need_sync = true;
+        }
     } else if (split_k > 1) {
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
 

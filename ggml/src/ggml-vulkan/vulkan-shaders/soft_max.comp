@@ -68,7 +68,8 @@ void soft_max(uint num_iters) {
     }
 
     // Find max
-    FLOAT_TYPE max_val = p.has_sinks == 0 ? uintBitsToFloat(0xFF800000) : data_c[i02];
+    const bool has_sinks = p.has_sinks == 1;
+    FLOAT_TYPE max_val = has_sinks ? data_c[i02] : uintBitsToFloat(0xFF800000);
 
     // Cache values while we compute the max, so we don't need to read them
     // again when we're ready to compute exp(x-max).
@@ -112,6 +113,14 @@ void soft_max(uint num_iters) {
     max_val = vals[0];
     barrier();
 
+    // Shared-KV attention writes zero for an entirely masked query.
+    if (p.has_sinks == 2 && max_val == uintBitsToFloat(0xFF800000)) {
+        for (uint col = tid; col < p.KX; col += BLOCK_SIZE) {
+            data_d[rowx * p.KX + col] = D_TYPE(0.0f);
+        }
+        return;
+    }
+
     FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
 
     // Compute sum{exp(x - max)}
@@ -150,7 +159,7 @@ void soft_max(uint num_iters) {
     }
     sum = vals[0];
 
-    if (p.has_sinks != 0) {
+    if (has_sinks) {
         sum += FLOAT_TYPE(exp(FLOAT_TYPE(data_c[i02]) - max_val));
     }
 
